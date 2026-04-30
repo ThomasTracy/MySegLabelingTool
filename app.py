@@ -30,6 +30,7 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -66,6 +67,14 @@ class InstanceView:
     visible: bool = True
 
 
+@dataclass
+class AreaView:
+    index: int
+    area: int
+    bbox: List[int]
+    mask: np.ndarray
+
+
 class CocoStore:
     def __init__(self):
         self.data: Optional[dict] = None
@@ -86,6 +95,16 @@ class CocoStore:
 
         self.path = json_path
         self.base_dir = os.path.dirname(json_path)
+
+        self._rebuild_indexes()
+
+    def _rebuild_indexes(self):
+        if not self.data:
+            self.images_by_id = {}
+            self.categories_by_id = {}
+            self.anns_by_image_id = {}
+            self.ann_index_by_id = {}
+            return
 
         self.images_by_id = {img["id"]: img for img in self.data.get("images", [])}
         self.categories_by_id = {cat["id"]: cat for cat in self.data.get("categories", [])}
@@ -137,8 +156,86 @@ class CocoStore:
         self.ann_index_by_id.pop(ann_id, None)
 
         return {
+            "type": "instance",
             "ann": ann_copy,
             "index": removed_index,
+        }
+
+    def replace_annotation_with_backup(
+        self,
+        ann_id: int,
+        updated_ann: Optional[dict],
+        backup_type: str = "area",
+        metadata: Optional[dict] = None,
+    ) -> Optional[dict]:
+        if not self.data:
+            return None
+
+        ann = self.ann_index_by_id.get(ann_id)
+        if not ann:
+            return None
+
+        annotations = self.data.get("annotations", [])
+        ann_index = -1
+        for idx, item in enumerate(annotations):
+            if item.get("id") == ann_id:
+                ann_index = idx
+                break
+        if ann_index < 0:
+            return None
+
+        if updated_ann is not None and updated_ann.get("id") != ann_id:
+            return None
+
+        backup = {
+            "type": backup_type,
+            "ann": deepcopy(ann),
+            "index": ann_index,
+        }
+        if metadata:
+            backup.update(metadata)
+
+        if updated_ann is None:
+            annotations.pop(ann_index)
+        else:
+            annotations[ann_index] = deepcopy(updated_ann)
+
+        self._rebuild_indexes()
+        return backup
+
+    def remove_image_with_backup(self, image_id: int) -> Optional[dict]:
+        if not self.data:
+            return None
+
+        images = self.data.get("images", [])
+        image_index = -1
+        image_obj = None
+        for idx, img in enumerate(images):
+            if img.get("id") == image_id:
+                image_index = idx
+                image_obj = img
+                break
+
+        if image_index < 0 or image_obj is None:
+            return None
+
+        ann_backups: List[dict] = []
+        annotations = self.data.get("annotations", [])
+        for idx, ann in enumerate(annotations):
+            if ann.get("image_id") == image_id:
+                ann_backups.append({"ann": deepcopy(ann), "index": idx})
+
+        for item in reversed(ann_backups):
+            annotations.pop(item["index"])
+
+        images.pop(image_index)
+        self._rebuild_indexes()
+
+        return {
+            "type": "image",
+            "image": deepcopy(image_obj),
+            "image_index": image_index,
+            "annotations": ann_backups,
         }
 
     def restore_annotation_from_backup(self, backup: dict) -> bool:
@@ -160,6 +257,58 @@ class CocoStore:
         image_id = ann["image_id"]
         self.anns_by_image_id.setdefault(image_id, []).append(ann)
         self.ann_index_by_id[ann_id] = ann
+        return True
+
+    def restore_annotation_state_from_backup(self, backup: dict) -> bool:
+        if not self.data:
+            return False
+        if not backup or "ann" not in backup:
+            return False
+
+        ann = deepcopy(backup["ann"])
+        ann_id = ann["id"]
+        annotations = self.data.get("annotations", [])
+
+        for idx, item in enumerate(annotations):
+            if item.get("id") == ann_id:
+                annotations[idx] = ann
+                self._rebuild_indexes()
+                return True
+
+        index = backup.get("index", len(annotations))
+        index = max(0, min(index, len(annotations)))
+        annotations.insert(index, ann)
+        self._rebuild_indexes()
+        return True
+
+    def restore_image_from_backup(self, backup: dict) -> bool:
+        if not self.data:
+            return False
+        if not backup or "image" not in backup:
+            return False
+
+        image_obj = deepcopy(backup["image"])
+        image_id = image_obj.get("id")
+        if image_id in self.images_by_id:
+            return False
+
+        images = self.data.get("images", [])
+        image_index = backup.get("image_index", len(images))
+        image_index = max(0, min(image_index, len(images)))
+        images.insert(image_index, image_obj)
+
+        annotations = self.data.get("annotations", [])
+        ann_backups = backup.get("annotations", [])
+        ann_backups = sorted(ann_backups, key=lambda it: it.get("index", len(annotations)))
+        for item in ann_backups:
+            ann = deepcopy(item.get("ann"))
+            if not ann:
+                continue
+            idx = item.get("index", len(annotations))
+            idx = max(0, min(idx, len(annotations)))
+            annotations.insert(idx, ann)
+
+        self._rebuild_indexes()
         return True
 
     def save(self, out_path: str):
@@ -332,12 +481,16 @@ class MainWindow(QMainWindow):
 
         self.instance_views: List[InstanceView] = []
         self.instance_checkboxes: Dict[int, QCheckBox] = {}
+        self.area_combos: Dict[int, QComboBox] = {}
         self.instance_rows: Dict[int, QWidget] = {}
         self.selected_ann_id: Optional[int] = None
+        self.selected_area_index: Optional[int] = None
 
         self.current_base_rgb: Optional[np.ndarray] = None
         self.current_masks: Dict[int, np.ndarray] = {}
+        self.current_area_infos: Dict[int, List[AreaView]] = {}
         self.undo_stack: List[dict] = []
+        self.last_delete_context: str = "instance"
 
         self._build_ui()
         self._build_menu_and_shortcuts()
@@ -368,7 +521,7 @@ class MainWindow(QMainWindow):
         self.btn_open_coco = QPushButton("导入COCO标注")
         self.btn_prev = QPushButton("上一张")
         self.btn_next = QPushButton("下一张")
-        self.btn_delete_instance = QPushButton("删除选中实例")
+        self.btn_delete_instance = QPushButton("删除选中区域/实例")
         self.btn_undo = QPushButton("撤销删除")
         self.btn_save = QPushButton("保存标注JSON")
 
@@ -394,6 +547,7 @@ class MainWindow(QMainWindow):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(QLabel("图片列表"))
         self.list_images = QListWidget()
+        self.list_images.setFocusPolicy(Qt.ClickFocus)
         left_layout.addWidget(self.list_images)
 
         center_panel = QWidget()
@@ -406,9 +560,10 @@ class MainWindow(QMainWindow):
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.addWidget(QLabel("实例列表（勾选=显示）"))
+        right_layout.addWidget(QLabel("实例列表（勾选=显示，多区域可下拉）"))
 
         self.instance_scroll = QScrollArea()
+        self.instance_scroll.setFocusPolicy(Qt.ClickFocus)
         self.instance_scroll.setWidgetResizable(True)
         self.instance_scroll_content = QWidget()
         self.instance_layout = QVBoxLayout(self.instance_scroll_content)
@@ -434,6 +589,7 @@ class MainWindow(QMainWindow):
         self.btn_save.clicked.connect(self.save_coco)
 
         self.list_images.currentRowChanged.connect(self.on_image_selected)
+        self.list_images.itemClicked.connect(lambda _item: self._set_delete_context("image"))
 
     def _build_menu_and_shortcuts(self):
         menubar = self.menuBar()
@@ -557,12 +713,17 @@ class MainWindow(QMainWindow):
             self.image_canvas.set_message("暂无图片")
             self.instance_views = []
             self.selected_ann_id = None
+            self.selected_area_index = None
+            self.current_masks = {}
+            self.current_area_infos = {}
             self.clear_instance_panel()
 
     def on_image_selected(self, row: int):
         if row < 0 or row >= len(self.images):
             return
         self.current_index = row
+        if self.list_images.hasFocus():
+            self._set_delete_context("image")
         self.render_current_image()
 
     def prev_image(self):
@@ -659,6 +820,7 @@ class MainWindow(QMainWindow):
             self.image_canvas.set_message(f"图片读取失败:\n{item.path}")
             self.current_base_rgb = None
             self.current_masks = {}
+            self.current_area_infos = {}
             self.clear_instance_panel()
             return
 
@@ -685,17 +847,17 @@ class MainWindow(QMainWindow):
                 )
             )
 
-        all_ann_ids = {inst.ann_id for inst in self.instance_views}
-        if self.selected_ann_id not in all_ann_ids:
-            self.selected_ann_id = next(iter(all_ann_ids), None)
-
         self.current_masks = {}
+        self.current_area_infos = {}
         h, w = rgb.shape[:2]
         for ann in anns:
             mask = self._decode_segmentation(ann.get("segmentation"), h, w)
             if mask is not None:
+                mask = (mask > 0).astype(np.uint8)
                 self.current_masks[ann["id"]] = mask
+                self.current_area_infos[ann["id"]] = self._split_mask_areas(mask)
 
+        self._validate_current_selection()
         self.rebuild_instance_panel()
         self.refresh_canvas_only(rgb, reset_view=True)
 
@@ -745,13 +907,36 @@ class MainWindow(QMainWindow):
                 continue
 
             color = seeded_color(ann_id)
+            area_infos = self.current_area_infos.get(ann_id)
+            if area_infos:
+                multi_area = len(area_infos) > 1
+                for area_info in area_infos:
+                    area_color = self._area_color(ann_id, area_info.index, color, multi_area)
+                    is_selected_area = (
+                        ann_id == self.selected_ann_id
+                        and area_info.index == self.selected_area_index
+                    )
+                    alpha = 0.62 if is_selected_area else 0.38
+                    m = area_info.mask > 0
+                    out[m, 0] = out[m, 0] * (1 - alpha) + area_color[0] * alpha
+                    out[m, 1] = out[m, 1] * (1 - alpha) + area_color[1] * alpha
+                    out[m, 2] = out[m, 2] * (1 - alpha) + area_color[2] * alpha
+
+                    contour_mask = (area_info.mask * 255).astype(np.uint8)
+                    contours, _ = cv2.findContours(contour_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if is_selected_area:
+                        cv2.drawContours(out, contours, -1, (255, 255, 255), 6)
+                        cv2.drawContours(out, contours, -1, area_color, 3)
+                    else:
+                        cv2.drawContours(out, contours, -1, area_color, 2)
+                continue
+
             alpha = 0.45
             m = mask > 0
             out[m, 0] = out[m, 0] * (1 - alpha) + color[0] * alpha
             out[m, 1] = out[m, 1] * (1 - alpha) + color[1] * alpha
             out[m, 2] = out[m, 2] * (1 - alpha) + color[2] * alpha
 
-            # contour
             contour_mask = (mask * 255).astype(np.uint8)
             contours, _ = cv2.findContours(contour_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             thickness = 4 if ann_id == self.selected_ann_id else 2
@@ -795,6 +980,114 @@ class MainWindow(QMainWindow):
 
         return None
 
+    def _split_mask_areas(self, mask: np.ndarray) -> List[AreaView]:
+        binary = (mask > 0).astype(np.uint8)
+        if not np.any(binary):
+            return []
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, 8, cv2.CV_32S)
+        raw_areas = []
+        for label_id in range(1, num_labels):
+            x = int(stats[label_id, cv2.CC_STAT_LEFT])
+            y = int(stats[label_id, cv2.CC_STAT_TOP])
+            w = int(stats[label_id, cv2.CC_STAT_WIDTH])
+            h = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+            area = int(stats[label_id, cv2.CC_STAT_AREA])
+            if area <= 0:
+                continue
+            raw_areas.append((y, x, w, h, area, label_id))
+
+        area_infos: List[AreaView] = []
+        for index, (_y, _x, w, h, area, label_id) in enumerate(sorted(raw_areas), start=1):
+            component_mask = (labels == label_id).astype(np.uint8)
+            bbox = self._bbox_from_mask(component_mask)
+            if bbox[2] <= 0 or bbox[3] <= 0:
+                continue
+            area_infos.append(
+                AreaView(
+                    index=index,
+                    area=area,
+                    bbox=bbox,
+                    mask=component_mask,
+                )
+            )
+        return area_infos
+
+    def _area_color(
+        self,
+        ann_id: int,
+        area_index: int,
+        instance_color: Tuple[int, int, int],
+        multi_area: bool,
+    ) -> Tuple[int, int, int]:
+        if not multi_area:
+            return instance_color
+        return seeded_color(ann_id * 10007 + area_index * 7919)
+
+    def _bbox_from_mask(self, mask: np.ndarray) -> List[int]:
+        ys, xs = np.where(mask > 0)
+        if len(xs) == 0 or len(ys) == 0:
+            return [0, 0, 0, 0]
+        x0 = int(xs.min())
+        y0 = int(ys.min())
+        x1 = int(xs.max())
+        y1 = int(ys.max())
+        return [x0, y0, x1 - x0 + 1, y1 - y0 + 1]
+
+    def _mask_to_polygons(self, mask: np.ndarray) -> List[List[float]]:
+        contour_mask = ((mask > 0).astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(contour_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        polygons: List[List[float]] = []
+        for contour in contours:
+            if len(contour) < 3 or cv2.contourArea(contour) <= 0:
+                continue
+            points = contour.reshape(-1, 2)
+            if points.shape[0] < 3:
+                continue
+            polygons.append(points.astype(float).reshape(-1).tolist())
+        return polygons
+
+    def _mask_to_rle(self, mask: np.ndarray) -> Optional[dict]:
+        if mask_utils is None:
+            return None
+        rle = mask_utils.encode(np.asfortranarray((mask > 0).astype(np.uint8)))
+        counts = rle.get("counts")
+        if isinstance(counts, bytes):
+            rle["counts"] = counts.decode("ascii")
+        rle["size"] = [int(mask.shape[0]), int(mask.shape[1])]
+        return rle
+
+    def _encode_mask_for_annotation(self, mask: np.ndarray, original_segmentation) -> Optional[object]:
+        if isinstance(original_segmentation, list):
+            polygons = self._mask_to_polygons(mask)
+            if polygons or mask_utils is None:
+                return polygons
+            return self._mask_to_rle(mask)
+        if isinstance(original_segmentation, dict):
+            return self._mask_to_rle(mask)
+        if mask_utils is not None:
+            return self._mask_to_rle(mask)
+        return self._mask_to_polygons(mask)
+
+    def _validate_current_selection(self):
+        all_ann_ids = [inst.ann_id for inst in self.instance_views]
+        if not all_ann_ids:
+            self.selected_ann_id = None
+            self.selected_area_index = None
+            return
+
+        if self.selected_ann_id not in set(all_ann_ids):
+            self.selected_ann_id = all_ann_ids[0]
+            self.selected_area_index = None
+
+        area_infos = self.current_area_infos.get(self.selected_ann_id, [])
+        valid_area_indices = {area.index for area in area_infos}
+        if valid_area_indices:
+            if self.selected_area_index not in valid_area_indices:
+                self.selected_area_index = area_infos[0].index
+        else:
+            self.selected_area_index = None
+
     # ---------- instance panel / editing ----------
 
     def clear_instance_panel(self):
@@ -804,6 +1097,7 @@ class MainWindow(QMainWindow):
             if widget:
                 widget.deleteLater()
         self.instance_checkboxes = {}
+        self.area_combos = {}
         self.instance_rows = {}
 
     def rebuild_instance_panel(self):
@@ -815,8 +1109,12 @@ class MainWindow(QMainWindow):
 
         for idx, inst in enumerate(self.instance_views):
             row = QWidget()
-            row_layout = QHBoxLayout(row)
+            row_layout = QVBoxLayout(row)
             row_layout.setContentsMargins(4, 2, 4, 2)
+            row_layout.setSpacing(2)
+
+            top_layout = QHBoxLayout()
+            top_layout.setContentsMargins(0, 0, 0, 0)
 
             color_box = QLabel()
             color_box.setFixedSize(14, 14)
@@ -827,11 +1125,35 @@ class MainWindow(QMainWindow):
             cb = QCheckBox(f"{inst.category_name}_{inst.ann_id}")
             cb.setChecked(inst.visible)
             cb.stateChanged.connect(self.on_instance_visibility_changed)
-            cb.clicked.connect(lambda _checked, ann_id=inst.ann_id: self.set_selected_ann(ann_id, ensure_visible=False))
+            cb.clicked.connect(lambda _checked, ann_id=inst.ann_id: self._on_instance_checkbox_clicked(ann_id))
 
-            row_layout.addWidget(color_box)
-            row_layout.addWidget(cb)
-            row_layout.addStretch(1)
+            top_layout.addWidget(color_box)
+            top_layout.addWidget(cb)
+            top_layout.addStretch(1)
+            row_layout.addLayout(top_layout)
+
+            area_infos = self.current_area_infos.get(inst.ann_id, [])
+            if len(area_infos) > 1:
+                combo = QComboBox()
+                combo.setFocusPolicy(Qt.ClickFocus)
+                for area_info in area_infos:
+                    x, y, w, h = area_info.bbox
+                    combo.addItem(
+                        f"区域 {area_info.index}  面积 {area_info.area}  bbox {x},{y},{w},{h}",
+                        area_info.index,
+                    )
+
+                selected_index = self.selected_area_index if inst.ann_id == self.selected_ann_id else area_infos[0].index
+                for combo_idx in range(combo.count()):
+                    if combo.itemData(combo_idx) == selected_index:
+                        combo.setCurrentIndex(combo_idx)
+                        break
+
+                combo.currentIndexChanged.connect(
+                    lambda _idx, ann_id=inst.ann_id: self._on_area_combo_changed(ann_id)
+                )
+                row_layout.addWidget(combo)
+                self.area_combos[inst.ann_id] = combo
 
             self.instance_layout.insertWidget(idx, row)
             self.instance_checkboxes[inst.ann_id] = cb
@@ -849,6 +1171,7 @@ class MainWindow(QMainWindow):
             selected_cb = self.instance_checkboxes.get(self.selected_ann_id)
             if selected_cb and not selected_cb.isChecked():
                 self.selected_ann_id = None
+                self.selected_area_index = None
                 self.refresh_instance_row_highlight()
 
         self.refresh_canvas_only()
@@ -860,28 +1183,68 @@ class MainWindow(QMainWindow):
             else:
                 row.setStyleSheet("")
 
-    def set_selected_ann(self, ann_id: Optional[int], ensure_visible: bool = True):
+    def set_selected_ann(
+        self,
+        ann_id: Optional[int],
+        area_index: Optional[int] = None,
+        ensure_visible: bool = True,
+    ):
         if ann_id is None or ann_id not in self.instance_checkboxes:
             self.selected_ann_id = None
+            self.selected_area_index = None
             self.refresh_instance_row_highlight()
             self.refresh_canvas_only()
             return
 
+        old_selected_ann_id = self.selected_ann_id
         self.selected_ann_id = ann_id
+        area_infos = self.current_area_infos.get(ann_id, [])
+        valid_area_indices = {area.index for area in area_infos}
+        if area_index is None and ann_id == old_selected_ann_id and self.selected_area_index in valid_area_indices:
+            area_index = self.selected_area_index
+        if area_index not in valid_area_indices:
+            area_index = area_infos[0].index if area_infos else None
+        self.selected_area_index = area_index
+        self._set_delete_context("instance")
         cb = self.instance_checkboxes.get(ann_id)
         if cb and ensure_visible and not cb.isChecked():
             cb.setChecked(True)
-        if cb:
+        if cb and not isinstance(QApplication.focusWidget(), QComboBox):
             cb.setFocus()
+
+        combo = self.area_combos.get(ann_id)
+        if combo is not None and area_index is not None:
+            combo.blockSignals(True)
+            for combo_idx in range(combo.count()):
+                if combo.itemData(combo_idx) == area_index:
+                    combo.setCurrentIndex(combo_idx)
+                    break
+            combo.blockSignals(False)
 
         self.refresh_instance_row_highlight()
         self.refresh_canvas_only()
 
     def on_canvas_click(self, x: int, y: int):
-        ann_id = self._pick_instance_at(x, y)
-        self.set_selected_ann(ann_id, ensure_visible=True)
+        picked = self._pick_instance_at(x, y)
+        if picked is None:
+            self.set_selected_ann(None, ensure_visible=True)
+            return
+        ann_id, area_index = picked
+        self.set_selected_ann(ann_id, area_index=area_index, ensure_visible=True)
 
-    def _pick_instance_at(self, x: int, y: int) -> Optional[int]:
+    def _on_instance_checkbox_clicked(self, ann_id: int):
+        self._set_delete_context("instance")
+        self.set_selected_ann(ann_id, ensure_visible=False)
+
+    def _on_area_combo_changed(self, ann_id: int):
+        combo = self.area_combos.get(ann_id)
+        if combo is None:
+            return
+        area_index = combo.currentData()
+        self._set_delete_context("instance")
+        self.set_selected_ann(ann_id, area_index=area_index, ensure_visible=True)
+
+    def _pick_instance_at(self, x: int, y: int) -> Optional[Tuple[int, Optional[int]]]:
         if self.current_index < 0 or self.current_index >= len(self.images):
             return None
 
@@ -890,7 +1253,7 @@ class MainWindow(QMainWindow):
             return None
 
         anns = self.coco.anns_by_image_id.get(item.coco_image_id, [])
-        candidates: List[Tuple[int, float]] = []
+        candidates: List[Tuple[int, Optional[int], float]] = []
 
         for ann in anns:
             ann_id = ann["id"]
@@ -903,16 +1266,23 @@ class MainWindow(QMainWindow):
                 continue
             if y < 0 or x < 0 or y >= mask.shape[0] or x >= mask.shape[1]:
                 continue
-            if mask[y, x] > 0:
+            area_infos = self.current_area_infos.get(ann_id, [])
+            for area_info in area_infos:
+                if area_info.mask[y, x] > 0:
+                    candidates.append((ann_id, area_info.index, float(area_info.area)))
+                    break
+
+            if not area_infos and mask[y, x] > 0:
                 area = float(ann.get("area", np.sum(mask)))
-                candidates.append((ann_id, area))
+                candidates.append((ann_id, None, area))
 
         if not candidates:
             return None
 
         # 多实例重叠时，优先选更小的实例
-        candidates.sort(key=lambda it: it[1])
-        return candidates[0][0]
+        candidates.sort(key=lambda it: it[2])
+        ann_id, area_index, _area = candidates[0]
+        return ann_id, area_index
 
     def _get_selected_ann_id(self) -> Optional[int]:
         if self.selected_ann_id is not None:
@@ -924,6 +1294,10 @@ class MainWindow(QMainWindow):
             for ann_id, cb in self.instance_checkboxes.items():
                 if cb is focused:
                     return ann_id
+        if isinstance(focused, QComboBox):
+            for ann_id, combo in self.area_combos.items():
+                if combo is focused:
+                    return ann_id
 
         # fallback: 返回第一个勾选中的实例
         for ann_id, cb in self.instance_checkboxes.items():
@@ -931,7 +1305,63 @@ class MainWindow(QMainWindow):
                 return ann_id
         return None
 
+    def _get_selected_area_index(self, ann_id: int) -> Optional[int]:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QComboBox):
+            for focused_ann_id, combo in self.area_combos.items():
+                if combo is focused and focused_ann_id == ann_id:
+                    return combo.currentData()
+
+        if ann_id == self.selected_ann_id:
+            area_infos = self.current_area_infos.get(ann_id, [])
+            valid_area_indices = {area.index for area in area_infos}
+            if self.selected_area_index in valid_area_indices:
+                return self.selected_area_index
+
+        combo = self.area_combos.get(ann_id)
+        if combo is not None:
+            return combo.currentData()
+
+        area_infos = self.current_area_infos.get(ann_id, [])
+        if len(area_infos) == 1:
+            return area_infos[0].index
+        return None
+
+    def _set_delete_context(self, context: str):
+        if context in ("image", "instance"):
+            self.last_delete_context = context
+
+    def _is_focus_inside(self, widget: QWidget) -> bool:
+        focused = QApplication.focusWidget()
+        while focused is not None:
+            if focused is widget:
+                return True
+            focused = focused.parentWidget()
+        return False
+
+    def _is_delete_image_context(self) -> bool:
+        if self._is_focus_inside(self.list_images):
+            return True
+
+        for cb in self.instance_checkboxes.values():
+            if self._is_focus_inside(cb):
+                return False
+        for combo in self.area_combos.values():
+            if self._is_focus_inside(combo):
+                return False
+
+        if self._is_focus_inside(self.instance_scroll) or self._is_focus_inside(self.image_canvas):
+            return False
+
+        return self.last_delete_context == "image"
+
     def delete_selected_instance(self):
+        if self._is_delete_image_context():
+            self.delete_selected_image()
+            return
+        self.delete_selected_instance_impl()
+
+    def delete_selected_instance_impl(self):
         if not self.coco.data:
             QMessageBox.warning(self, "提示", "请先导入COCO标注文件。")
             return
@@ -942,6 +1372,12 @@ class MainWindow(QMainWindow):
         ann_id = self._get_selected_ann_id()
         if ann_id is None:
             QMessageBox.information(self, "提示", "请先在右侧实例列表中点击一个实例。")
+            return
+
+        area_index = self._get_selected_area_index(ann_id)
+        area_infos = self.current_area_infos.get(ann_id, [])
+        if area_infos and area_index is not None:
+            self.delete_selected_area_impl(ann_id, area_index)
             return
 
         ret = QMessageBox.question(
@@ -956,7 +1392,100 @@ class MainWindow(QMainWindow):
         if backup is not None:
             self.undo_stack.append(backup)
         self.selected_ann_id = None
+        self.selected_area_index = None
         self.render_current_image()
+
+    def delete_selected_area_impl(self, ann_id: int, area_index: int):
+        ann = self.coco.ann_index_by_id.get(ann_id)
+        mask = self.current_masks.get(ann_id)
+        area_info = self._find_area_info(ann_id, area_index)
+        if ann is None or mask is None or area_info is None:
+            QMessageBox.warning(self, "提示", "未找到当前选中的独立区域。")
+            return
+
+        area_infos = self.current_area_infos.get(ann_id, [])
+        if len(area_infos) > 1:
+            confirm_text = f"确认删除实例 {ann_id} 的区域 {area_index} 吗？\n该实例的其他区域会保留。"
+        else:
+            confirm_text = f"确认删除实例 {ann_id} 的唯一区域吗？\n删除后该实例会从标注中移除。"
+
+        ret = QMessageBox.question(self, "确认删除", confirm_text)
+        if ret != QMessageBox.Yes:
+            return
+
+        new_mask = (mask > 0).astype(np.uint8)
+        new_mask[area_info.mask > 0] = 0
+
+        updated_ann: Optional[dict] = None
+        remaining_area = int(np.sum(new_mask > 0))
+        if remaining_area > 0:
+            segmentation = self._encode_mask_for_annotation(new_mask, ann.get("segmentation"))
+            if segmentation is None:
+                QMessageBox.warning(self, "提示", "当前环境无法重新编码该标注的mask，删除区域失败。")
+                return
+
+            updated_ann = deepcopy(ann)
+            updated_ann["segmentation"] = segmentation
+            updated_ann["area"] = remaining_area
+            updated_ann["bbox"] = self._bbox_from_mask(new_mask)
+
+        backup = self.coco.replace_annotation_with_backup(
+            ann_id,
+            updated_ann,
+            backup_type="area",
+            metadata={"area_index": area_index},
+        )
+        if backup is not None:
+            self.undo_stack.append(backup)
+
+        if remaining_area > 0:
+            remaining_count = max(0, len(area_infos) - 1)
+            self.selected_ann_id = ann_id
+            self.selected_area_index = min(area_index, remaining_count) if remaining_count else None
+        else:
+            self.selected_ann_id = None
+            self.selected_area_index = None
+        self._set_delete_context("instance")
+        self.render_current_image()
+
+    def _find_area_info(self, ann_id: int, area_index: int) -> Optional[AreaView]:
+        for area_info in self.current_area_infos.get(ann_id, []):
+            if area_info.index == area_index:
+                return area_info
+        return None
+
+    def delete_selected_image(self):
+        if self.current_index < 0 or self.current_index >= len(self.images):
+            return
+
+        item = self.images[self.current_index]
+        ret = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确认删除图片 {item.display_name} 吗？\n（图片文件本身不会被删除，仅从当前列表和标注中移除）",
+        )
+        if ret != QMessageBox.Yes:
+            return
+
+        deleted_idx = self.current_index
+        deleted_item = deepcopy(item)
+
+        backup: dict = {
+            "type": "image",
+            "ui_item": deleted_item,
+            "ui_index": deleted_idx,
+        }
+        if self.coco.data and item.coco_image_id is not None:
+            coco_backup = self.coco.remove_image_with_backup(item.coco_image_id)
+            if coco_backup is not None:
+                backup["coco"] = coco_backup
+
+        self.images.pop(deleted_idx)
+        self.undo_stack.append(backup)
+        self._set_delete_context("image")
+
+        next_idx = deleted_idx if deleted_idx < len(self.images) else len(self.images) - 1
+        self.refresh_image_list(select_idx=max(0, next_idx))
 
     def undo_delete(self):
         if not self.undo_stack:
@@ -964,12 +1493,55 @@ class MainWindow(QMainWindow):
             return
 
         backup = self.undo_stack.pop()
+        if backup.get("type") == "image":
+            coco_backup = backup.get("coco")
+            if coco_backup is not None:
+                restored = self.coco.restore_image_from_backup(coco_backup)
+                if not restored:
+                    QMessageBox.warning(self, "提示", "撤销失败：历史记录无效。")
+                    return
+
+            ui_item = backup.get("ui_item")
+            if isinstance(ui_item, LoadedImage):
+                restored_item = LoadedImage(
+                    path=ui_item.path,
+                    display_name=ui_item.display_name,
+                    coco_image_id=ui_item.coco_image_id,
+                )
+            else:
+                restored_item = LoadedImage(
+                    path=ui_item.get("path", ""),
+                    display_name=ui_item.get("display_name", ""),
+                    coco_image_id=ui_item.get("coco_image_id"),
+                )
+
+            insert_idx = backup.get("ui_index", len(self.images))
+            insert_idx = max(0, min(insert_idx, len(self.images)))
+            self.images.insert(insert_idx, restored_item)
+            self._set_delete_context("image")
+            self.refresh_image_list(select_idx=insert_idx)
+            return
+
+        if backup.get("type") == "area":
+            restored = self.coco.restore_annotation_state_from_backup(backup)
+            if not restored:
+                QMessageBox.warning(self, "提示", "撤销失败：历史记录无效。")
+                return
+
+            self.selected_ann_id = backup["ann"]["id"]
+            self.selected_area_index = backup.get("area_index")
+            self._set_delete_context("instance")
+            self.render_current_image()
+            return
+
         restored = self.coco.restore_annotation_from_backup(backup)
         if not restored:
             QMessageBox.warning(self, "提示", "撤销失败：历史记录无效。")
             return
 
         self.selected_ann_id = backup["ann"]["id"]
+        self.selected_area_index = None
+        self._set_delete_context("instance")
         self.render_current_image()
 
 
